@@ -209,6 +209,10 @@ def _interactive() -> bool:
     return sys.stdin.isatty() and not _QUIET
 
 
+# Nowo wygenerowane PDF-y z tego uruchomienia (do pytania o wydruk).
+NEW_PDFS: list = []
+
+
 def log(msg: str) -> None:
     line = f"[KSeF] {msg}"
     if not _QUIET:
@@ -528,6 +532,7 @@ def extract_invoices(data: bytes, out_dir: Path, date_type: str = DEFAULT_DATE_T
                 continue
             dest.write_bytes(pdf)
             remove_sibling_xml(dest)
+            NEW_PDFS.append(dest)
             new += 1
             log(f"    zapisano {month}/{dest.name}")
     else:
@@ -1038,6 +1043,7 @@ def run_single(client: "KsefClient", out_dir: Path, date_from: str, date_to: str
                     continue
                 dest.write_bytes(pdf)
                 remove_sibling_xml(dest)
+                NEW_PDFS.append(dest)
                 total_new += 1
                 log(f"    zapisano {rel}")
     return total_found, total_new, records
@@ -1281,6 +1287,52 @@ def process_company(company: dict, spec: dict, state: dict, date_type: str,
     return total_found, total_new
 
 
+def _print_file(path: Path) -> None:
+    """Wysyła plik na domyślną drukarkę (macOS/Linux: lp, Windows: czasownik 'print').
+
+    KSEF_PRINT_CMD (np. 'lp -d Biuro' albo '"C:\\Sumatra\\SumatraPDF.exe" -print-to-default')
+    nadpisuje domyślne zachowanie; ścieżka pliku jest doklejana na końcu.
+    """
+    import shlex
+    custom = os.environ.get("KSEF_PRINT_CMD", "").strip()
+    if custom:
+        subprocess.run(shlex.split(custom, posix=(os.name != "nt")) + [str(path)], check=True)
+    elif os.name == "nt":
+        os.startfile(str(path), "print")  # type: ignore[attr-defined]
+    else:
+        subprocess.run(["lp", str(path)], check=True)
+
+
+def maybe_print_new() -> None:
+    """Pyta, czy wydrukować nowo pobrane PDF-y, i drukuje je na domyślnej drukarce.
+
+    KSEF_PRINT: ask (domyślnie, pyta tylko w terminalu) | yes (drukuje bez pytania) | no.
+    """
+    if not NEW_PDFS:
+        return
+    mode = os.environ.get("KSEF_PRINT", "ask").strip().lower()
+    if mode in ("no", "n", "nie", "0", "false"):
+        return
+    files = sorted(set(NEW_PDFS))
+    if mode in ("yes", "y", "tak", "t", "1", "true"):
+        answer = "t"
+    elif _interactive():
+        answer = input(f"Wydrukować {len(files)} nowych faktur na domyślnej drukarce? [t/N]: ").strip().lower()
+    else:
+        return
+    if answer not in ("t", "tak", "y", "yes"):
+        return
+    ok = 0
+    for f in files:
+        try:
+            _print_file(f)
+            ok += 1
+            log(f"  wysłano do druku: {f.name}")
+        except Exception as e:
+            log(f"  [BŁĄD] druk {f.name}: {e}")
+    log(f"Wysłano do druku: {ok}/{len(files)}")
+
+
 def parse_args():
     p = argparse.ArgumentParser(description="Pobieranie faktur z KSeF 2.0.")
     p.add_argument("-q", "--quiet", action="store_true",
@@ -1324,6 +1376,8 @@ def main() -> None:
         log("=" * 60)
         log(f"RAZEM ({len(selected)} firm): pobrano {grand_found} faktur, "
             f"nowych: {grand_new} szt.")
+
+    maybe_print_new()
 
 
 if __name__ == "__main__":

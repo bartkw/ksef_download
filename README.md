@@ -124,6 +124,9 @@ Skopiuj `env.example.txt` do `.env` i ustaw:
   `Invoicing` (przyjęcia w KSeF) lub `PermanentStorage` (trwałego zapisu),
 - `KSEF_MODE` – tryb pobierania: `single` (domyślnie) lub `export`,
 - `KSEF_FORMAT` – format zapisu: `xml` (domyślnie) lub `pdf`,
+- `KSEF_PRINT` – druk nowych PDF: `ask` (domyślnie; pyta `[t/N]` po pobraniu), `yes`, `no`.
+  macOS/Linux używa `lp`, Windows – czasownika „print” domyślnej aplikacji do PDF
+  (np. Adobe Reader). `KSEF_PRINT_CMD` pozwala podać własne polecenie (np. SumatraPDF),
 - `KSEF_DATE_FROM`, `KSEF_DATE_TO` – zakres dat dla uruchomień
   **nieinteraktywnych** (np. cron); interaktywnie skrypt pyta o daty.
 
