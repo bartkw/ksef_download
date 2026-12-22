@@ -1,16 +1,20 @@
 {
-  "_uwaga": "Skopiuj do firmy.json i uzupełnij. NIE commituj firmy.json (zawiera tokeny!). Pole env: prod | demo | test. JSON nie dopuszcza komentarzy.",
+  "_uwaga": "Skopiuj do firmy.json i uzupełnij. NIE commituj firmy.json. Uwierzytelnienie: certyfikat (certyfikat + klucz + haslo_klucza) albo token. haslo_klucza może być 'env:NAZWA_ZMIENNEJ'. Ścieżki względne liczone od folderu skryptu. Pole env: prod | demo | test. JSON nie dopuszcza komentarzy.",
   "firmy": [
     {
       "nazwa": "Moja Firma",
       "nip": "1111111111",
-      "token": "TU-WKLEJ-TOKEN-KSeF",
+      "certyfikat": "certyfikaty/moja-firma.crt",
+      "klucz": "certyfikaty/moja-firma.key",
+      "haslo_klucza": "env:KSEF_HASLO_MOJA_FIRMA",
       "env": "prod"
     },
     {
-      "nazwa": "Druga Sp. z o.o.",
+      "nazwa": "Druga Sp. z o.o. (ten sam certyfikat osoby)",
       "nip": "2222222222",
-      "token": "TU-WKLEJ-TOKEN-KSeF",
+      "certyfikat": "certyfikaty/moja-firma.crt",
+      "klucz": "certyfikaty/moja-firma.key",
+      "haslo_klucza": "env:KSEF_HASLO_MOJA_FIRMA",
       "env": "prod"
     },
     {

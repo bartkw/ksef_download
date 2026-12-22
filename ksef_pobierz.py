@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Pobieranie faktur z KSeF 2.0 przy użyciu tokena KSeF.
+Pobieranie faktur z KSeF 2.0 (uwierzytelnienie certyfikatem KSeF albo tokenem).
 
 Flow (zgodnie z dokumentacją MF: github.com/CIRFMF/ksef-docs):
   1. POST /auth/challenge                 -> challenge + timestamp
-  2. szyfrowanie "token|timestamp" kluczem publicznym MF (RSA-OAEP SHA-256)
-  3. POST /auth/ksef-token                -> referenceNumber + tymczasowy token
+  2-3. certyfikat: AuthTokenRequest podpisany XAdES -> POST /auth/xades-signature
+       token:      "token|timestamp" szyfrowane RSA-OAEP -> POST /auth/ksef-token
+                                          -> referenceNumber + tymczasowy token
   4. GET  /auth/{referenceNumber}         -> oczekiwanie na status = sukces
   5. POST /auth/token/redeem             -> accessToken (Bearer)
   6. POST /invoices/query/metadata        -> lista ksefNumber (osobno sprzedaż/zakup)
@@ -544,14 +545,218 @@ def extract_invoices(data: bytes, out_dir: Path, date_type: str = DEFAULT_DATE_T
 
 
 # --------------------------------------------------------------------------- #
+# PODPIS XAdES (uwierzytelnianie certyfikatem)
+# --------------------------------------------------------------------------- #
+#
+# KSeF 2.0: POST /auth/xades-signature przyjmuje dokument AuthTokenRequest
+# podpisany podpisem XAdES (otaczanym/enveloped). Składamy XAdES-BES:
+#   - Reference URI=""  (enveloped-signature + exc-c14n) -> skrót dokumentu,
+#   - Reference do SignedProperties (SigningTime + SigningCertificate),
+#   - SignatureMethod rsa-sha256 (RSA) albo ecdsa-sha256 (EC, R||S).
+# Wymagania MF: github.com/CIRFMF/ksef-docs/blob/main/auth/podpis-xades.md
+
+NS_AUTH = "http://ksef.mf.gov.pl/auth/token/2.0"
+NS_DS = "http://www.w3.org/2000/09/xmldsig#"
+NS_XADES = "http://uri.etsi.org/01903/v1.3.2#"
+ALG_C14N = "http://www.w3.org/2001/10/xml-exc-c14n#"
+ALG_ENVELOPED = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
+ALG_SHA256 = "http://www.w3.org/2001/04/xmlenc#sha256"
+ALG_RSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+ALG_ECDSA_SHA256 = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+SUBJECT_ID_TYPES = ("certificateSubject", "certificateFingerprint")
+
+
+def _read_secret(value: str) -> str:
+    """Hasło może być podane wprost albo jako 'env:NAZWA_ZMIENNEJ'."""
+    if value and value.startswith("env:"):
+        return os.environ.get(value[4:], "")
+    return value or ""
+
+
+class XadesSigner:
+    """Certyfikat + klucz prywatny do podpisu AuthTokenRequest.
+
+    Obsługuje: osobne pliki certyfikatu (.crt/.cer/.pem, PEM lub DER) i klucza
+    (.key/.pem, PEM lub DER, także zaszyfrowany hasłem) albo jeden plik
+    PKCS#12 (.p12/.pfx) z certyfikatem i kluczem.
+    """
+
+    def __init__(self, cert_path: Path, key_path: "Path | None", password: str = "",
+                 label: str = ""):
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec, rsa
+        from cryptography.hazmat.primitives.serialization import pkcs12
+
+        self.label = label or cert_path.name
+        pwd = password.encode("utf-8") if password else None
+
+        if not cert_path.exists():
+            sys.exit(f"[BŁĄD] Nie znaleziono pliku certyfikatu: {cert_path}")
+        cert_bytes = cert_path.read_bytes()
+
+        if cert_path.suffix.lower() in (".p12", ".pfx"):
+            key, cert, _ = self._load_secret(
+                lambda p: pkcs12.load_key_and_certificates(cert_bytes, p),
+                pwd, cert_path)
+            if key is None or cert is None:
+                sys.exit(f"[BŁĄD] Plik {cert_path.name} nie zawiera certyfikatu i klucza.")
+        else:
+            if b"-----BEGIN" in cert_bytes:
+                cert = x509.load_pem_x509_certificate(cert_bytes)
+            else:
+                cert = x509.load_der_x509_certificate(cert_bytes)
+            if key_path is None:
+                sys.exit(f"[BŁĄD] Brak ścieżki do klucza prywatnego dla certyfikatu "
+                         f"{cert_path.name} (pole 'klucz' / KSEF_KEY).")
+            if not key_path.exists():
+                sys.exit(f"[BŁĄD] Nie znaleziono pliku klucza prywatnego: {key_path}")
+            key_bytes = key_path.read_bytes()
+            loader = (serialization.load_pem_private_key if b"-----BEGIN" in key_bytes
+                      else serialization.load_der_private_key)
+            key = self._load_secret(lambda p: loader(key_bytes, p), pwd, key_path)
+
+        if isinstance(key, rsa.RSAPrivateKey):
+            self.alg = ALG_RSA_SHA256
+        elif isinstance(key, ec.EllipticCurvePrivateKey):
+            self.alg = ALG_ECDSA_SHA256
+        else:
+            sys.exit("[BŁĄD] Nieobsługiwany typ klucza (wymagany RSA albo EC).")
+        if key.public_key().public_numbers() != cert.public_key().public_numbers():
+            sys.exit(f"[BŁĄD] Klucz prywatny nie pasuje do certyfikatu {cert_path.name}.")
+
+        self.key = key
+        self.cert = cert
+        self.cert_der = cert.public_bytes(serialization.Encoding.DER)
+        self.not_after = getattr(cert, "not_valid_after_utc", None) or \
+            cert.not_valid_after.replace(tzinfo=timezone.utc)
+
+    @staticmethod
+    def _load_secret(load, pwd, path: Path):
+        """Wczytuje klucz; przy braku/złym haśle pyta interaktywnie (getpass)."""
+        try:
+            return load(pwd)
+        except (TypeError, ValueError) as e:
+            # TypeError: klucz zaszyfrowany, a nie podano hasła;
+            # ValueError: złe hasło (albo uszkodzony plik).
+            if not _interactive():
+                sys.exit(f"[BŁĄD] Nie można odczytać {path.name}: {e}. "
+                         f"Podaj hasło do klucza (pole 'haslo_klucza' / KSEF_KEY_PASSWORD).")
+            import getpass
+            pw = getpass.getpass(f"Hasło do klucza {path.name}: ")
+            try:
+                return load(pw.encode("utf-8"))
+            except (TypeError, ValueError) as e2:
+                sys.exit(f"[BŁĄD] Nie można odczytać {path.name}: {e2}")
+
+    def _sign(self, data: bytes) -> bytes:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        if self.alg == ALG_RSA_SHA256:
+            return self.key.sign(data, padding.PKCS1v15(), hashes.SHA256())
+        # ECDSA: XMLDSig wymaga R||S (stała długość), a nie DER.
+        r, s = decode_dss_signature(self.key.sign(data, ec.ECDSA(hashes.SHA256())))
+        size = (self.key.curve.key_size + 7) // 8
+        return r.to_bytes(size, "big") + s.to_bytes(size, "big")
+
+    def build_auth_request(self, challenge: str, nip: str, subject_id_type: str) -> bytes:
+        """Zwraca podpisany (XAdES-BES, enveloped) dokument AuthTokenRequest."""
+        try:
+            from lxml import etree
+        except ImportError:
+            sys.exit("[BŁĄD] Uwierzytelnianie certyfikatem wymaga lxml: pip install lxml")
+
+        def b64(b: bytes) -> str:
+            return base64.b64encode(b).decode("ascii")
+
+        def c14n(el) -> bytes:
+            return etree.tostring(el, method="c14n", exclusive=True, with_comments=False)
+
+        def sha256(b: bytes) -> str:
+            h = hashes.Hash(hashes.SHA256())
+            h.update(b)
+            return b64(h.finalize())
+
+        A = "{%s}" % NS_AUTH
+        D = "{%s}" % NS_DS
+        X = "{%s}" % NS_XADES
+        uid = hashlib.sha1(os.urandom(16)).hexdigest()[:12]
+        sig_id, sp_id = f"Signature-{uid}", f"SignedProperties-{uid}"
+
+        # --- dokument do podpisu (bez białych znaków między elementami) ---
+        root = etree.Element(A + "AuthTokenRequest", nsmap={None: NS_AUTH})
+        etree.SubElement(root, A + "Challenge").text = challenge
+        ctx = etree.SubElement(root, A + "ContextIdentifier")
+        etree.SubElement(ctx, A + "Nip").text = nip
+        etree.SubElement(root, A + "SubjectIdentifierType").text = subject_id_type
+
+        # Skrót dokumentu liczony PRZED dołożeniem podpisu = wynik transformacji
+        # enveloped-signature (usunięcie ds:Signature) + exc-c14n.
+        doc_digest = sha256(c14n(root))
+
+        # --- ds:Signature ---
+        sig = etree.SubElement(root, D + "Signature", nsmap={"ds": NS_DS}, Id=sig_id)
+        si = etree.SubElement(sig, D + "SignedInfo")
+        etree.SubElement(si, D + "CanonicalizationMethod", Algorithm=ALG_C14N)
+        etree.SubElement(si, D + "SignatureMethod", Algorithm=self.alg)
+
+        ref = etree.SubElement(si, D + "Reference", URI="")
+        tr = etree.SubElement(ref, D + "Transforms")
+        etree.SubElement(tr, D + "Transform", Algorithm=ALG_ENVELOPED)
+        etree.SubElement(tr, D + "Transform", Algorithm=ALG_C14N)
+        etree.SubElement(ref, D + "DigestMethod", Algorithm=ALG_SHA256)
+        etree.SubElement(ref, D + "DigestValue").text = doc_digest
+
+        ref_sp = etree.SubElement(si, D + "Reference", URI="#" + sp_id,
+                                  Type="http://uri.etsi.org/01903#SignedProperties")
+        tr = etree.SubElement(ref_sp, D + "Transforms")
+        etree.SubElement(tr, D + "Transform", Algorithm=ALG_C14N)
+        etree.SubElement(ref_sp, D + "DigestMethod", Algorithm=ALG_SHA256)
+        sp_digest_el = etree.SubElement(ref_sp, D + "DigestValue")
+
+        sig_value_el = etree.SubElement(sig, D + "SignatureValue")
+        ki = etree.SubElement(sig, D + "KeyInfo")
+        etree.SubElement(etree.SubElement(ki, D + "X509Data"),
+                         D + "X509Certificate").text = b64(self.cert_der)
+
+        # --- XAdES: QualifyingProperties / SignedProperties ---
+        obj = etree.SubElement(sig, D + "Object")
+        qp = etree.SubElement(obj, X + "QualifyingProperties", nsmap={"xades": NS_XADES},
+                              Target="#" + sig_id)
+        sp = etree.SubElement(qp, X + "SignedProperties", Id=sp_id)
+        ssp = etree.SubElement(sp, X + "SignedSignatureProperties")
+        etree.SubElement(ssp, X + "SigningTime").text = \
+            datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cert_el = etree.SubElement(etree.SubElement(ssp, X + "SigningCertificate"), X + "Cert")
+        cd = etree.SubElement(cert_el, X + "CertDigest")
+        etree.SubElement(cd, D + "DigestMethod", Algorithm=ALG_SHA256)
+        etree.SubElement(cd, D + "DigestValue").text = sha256(self.cert_der)
+        iss = etree.SubElement(cert_el, X + "IssuerSerial")
+        etree.SubElement(iss, D + "X509IssuerName").text = self.cert.issuer.rfc4514_string()
+        etree.SubElement(iss, D + "X509SerialNumber").text = str(self.cert.serial_number)
+
+        # Skrót SignedProperties — liczony już w docelowym miejscu drzewa.
+        sp_digest_el.text = sha256(c14n(sp))
+        sig_value_el.text = b64(self._sign(c14n(si)))
+
+        return etree.tostring(root, xml_declaration=True, encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
 # KLIENT KSeF
 # --------------------------------------------------------------------------- #
 
 class KsefClient:
-    def __init__(self, base_url: str, nip: str, token: str):
+    def __init__(self, base_url: str, nip: str, token: "str | None" = None,
+                 signer: "XadesSigner | None" = None,
+                 subject_id_type: str = "certificateSubject"):
+        if not token and not signer:
+            raise ValueError("Wymagany token KSeF albo certyfikat.")
         self.base = base_url.rstrip("/")
         self.nip = nip
         self.token = token
+        self.signer = signer
+        self.subject_id_type = subject_id_type
         self.session = requests.Session()
         self.access_token: str | None = None
 
@@ -567,9 +772,13 @@ class KsefClient:
             h["Authorization"] = f"Bearer {tok}"
         return h
 
-    def _post(self, path: str, json=None, auth_token: str | None = None) -> requests.Response:
-        r = self.session.post(self._url(path), json=json,
-                              headers=self._headers(auth_token), timeout=HTTP_TIMEOUT_S)
+    def _post(self, path: str, json=None, auth_token: str | None = None,
+              xml: "bytes | None" = None) -> requests.Response:
+        headers = self._headers(auth_token)
+        if xml is not None:
+            headers["Content-Type"] = "application/xml"
+        r = self.session.post(self._url(path), json=json, data=xml,
+                              headers=headers, timeout=HTTP_TIMEOUT_S)
         self._check(r)
         return r
 
@@ -652,25 +861,30 @@ class KsefClient:
         else:
             ts_ms = self._to_ms(ch.get("timestamp") or ch.get("Timestamp"))
 
-        # 2. szyfrowanie tokena
-        public_key, _ = self._fetch_certificate("KsefTokenEncryption")
-        encrypted = self._encrypt_token(public_key, ts_ms)
-
-        # 3. init z tokenem
-        log("Wysyłam żądanie uwierzytelnienia tokenem...")
-        body = {
-            "challenge": challenge,
-            "contextIdentifier": {"type": "Nip", "value": self.nip},
-            "encryptedToken": encrypted,
-        }
-        init = self._post("/auth/ksef-token", json=body).json()
+        # 2-3. init: podpis XAdES certyfikatem (preferowany) albo token KSeF
+        if self.signer:
+            endpoint = "/auth/xades-signature"
+            log(f"Wysyłam żądanie uwierzytelnienia certyfikatem ({self.signer.label})...")
+            signed = self.signer.build_auth_request(challenge, self.nip, self.subject_id_type)
+            init = self._post(endpoint, xml=signed).json()
+        else:
+            endpoint = "/auth/ksef-token"
+            public_key, _ = self._fetch_certificate("KsefTokenEncryption")
+            encrypted = self._encrypt_token(public_key, ts_ms)
+            log("Wysyłam żądanie uwierzytelnienia tokenem...")
+            body = {
+                "challenge": challenge,
+                "contextIdentifier": {"type": "Nip", "value": self.nip},
+                "encryptedToken": encrypted,
+            }
+            init = self._post(endpoint, json=body).json()
         reference = init.get("referenceNumber") or init.get("ReferenceNumber")
         temp_token = (init.get("authenticationToken") or init.get("AuthenticationToken")
                       or {})
         if isinstance(temp_token, dict):
             temp_token = temp_token.get("token") or temp_token.get("value")
         if not reference or not temp_token:
-            sys.exit(f"[BŁĄD] Niepełna odpowiedź /auth/ksef-token: {init}")
+            sys.exit(f"[BŁĄD] Niepełna odpowiedź {endpoint}: {init}")
 
         # 4. oczekiwanie na zakończenie uwierzytelnienia
         log("Czekam na zakończenie uwierzytelnienia...")
@@ -1086,9 +1300,29 @@ def run_export(client: "KsefClient", out_dir: Path, date_from: str, date_to: str
 def load_companies(here: Path) -> list:
     """Wczytuje listę firm z firmy.json; awaryjnie pojedynczą firmę z .env.
 
-    Każda firma: {nazwa, nip, token, env}. env domyślnie z KSEF_ENV / 'prod'.
+    Każda firma: {nazwa, nip, env, token?, cert?, key?, key_password?, subject_id_type}.
+    Uwierzytelnienie: certyfikat (cert [+ key]) ma pierwszeństwo przed tokenem.
+    env domyślnie z KSEF_ENV / 'prod'.
     """
     default_env = os.environ.get("KSEF_ENV", "prod").lower()
+    default_sid = os.environ.get("KSEF_SUBJECT_ID_TYPE", "certificateSubject").strip()
+
+    def auth_fields(f: dict) -> dict:
+        def path(v):
+            if not v:
+                return None
+            pth = Path(os.path.expanduser(str(v)))
+            return pth if pth.is_absolute() else here / pth
+        sid = (f.get("typ_identyfikatora") or default_sid).strip()
+        if sid not in SUBJECT_ID_TYPES:
+            sys.exit(f"[BŁĄD] Nieznany typ_identyfikatora={sid!r}. "
+                     f"Dozwolone: {', '.join(SUBJECT_ID_TYPES)}.")
+        return {
+            "cert": path(f.get("certyfikat") or f.get("cert")),
+            "key": path(f.get("klucz") or f.get("key")),
+            "key_password": _read_secret(f.get("haslo_klucza") or f.get("key_password") or ""),
+            "subject_id_type": sid,
+        }
     cfg = here / "firmy.json"
     if cfg.exists():
         try:
@@ -1100,25 +1334,31 @@ def load_companies(here: Path) -> list:
         for f in firmy or []:
             token = f.get("token") or f.get("KSEF_TOKEN")
             nip = str(f.get("nip") or f.get("KSEF_NIP") or "")
-            if not token or not nip:
+            auth = auth_fields(f)
+            if not nip or not (token or auth["cert"]):
                 continue
             out.append({
                 "nazwa": f.get("nazwa") or f.get("name") or nip,
                 "nip": nip,
                 "token": token,
                 "env": (f.get("env") or default_env).lower(),
+                **auth,
             })
         if not out:
-            sys.exit("[BŁĄD] firmy.json nie zawiera żadnej firmy z 'token' i 'nip'.")
+            sys.exit("[BŁĄD] firmy.json nie zawiera żadnej firmy z 'nip' oraz "
+                     "'certyfikat' (lub 'token').")
         return out
     # Awaryjnie: pojedyncza firma z .env
     token = os.environ.get("KSEF_TOKEN")
     nip = os.environ.get("KSEF_NIP")
-    if token and nip:
+    auth = auth_fields({"certyfikat": os.environ.get("KSEF_CERT"),
+                        "klucz": os.environ.get("KSEF_KEY"),
+                        "haslo_klucza": os.environ.get("KSEF_KEY_PASSWORD")})
+    if nip and (token or auth["cert"]):
         return [{"nazwa": os.environ.get("KSEF_FIRMA_NAZWA") or nip,
-                 "nip": nip, "token": token, "env": default_env}]
+                 "nip": nip, "token": token, "env": default_env, **auth}]
     sys.exit("[BŁĄD] Brak konfiguracji firm. Utwórz firmy.json (wzór: firmy.example.json) "
-             "albo uzupełnij KSEF_TOKEN i KSEF_NIP w .env.")
+             "albo uzupełnij KSEF_NIP oraz KSEF_CERT/KSEF_KEY (lub KSEF_TOKEN) w .env.")
 
 
 def choose_companies(companies: list) -> list:
@@ -1238,6 +1478,10 @@ def company_slug(name: str) -> str:
     return s or "firma"
 
 
+# Wczytane certyfikaty (ten sam certyfikat dla kilku firm = jedno pytanie o hasło).
+_SIGNERS: dict = {}
+
+
 def process_company(company: dict, spec: dict, state: dict, date_type: str,
                     mode: str, fmt: str) -> tuple:
     """Przetwarza jedną firmę: ustala zakres dat (per firma), pobiera faktury,
@@ -1259,7 +1503,27 @@ def process_company(company: dict, spec: dict, state: dict, date_type: str,
     log(f"Zakres dat: {date_from} .. {date_to} | dateType: {date_type} "
         f"| tryb: {mode} | format: {fmt}")
 
-    client = KsefClient(base_url, company["nip"], company["token"])
+    signer = None
+    if company.get("cert"):
+        cache_key = (str(company["cert"]), str(company.get("key")))
+        signer = _SIGNERS.get(cache_key)
+        if signer is None:
+            signer = XadesSigner(company["cert"], company.get("key"),
+                                 company.get("key_password", ""), company["cert"].name)
+            _SIGNERS[cache_key] = signer
+        days_left = (signer.not_after - datetime.now(timezone.utc)).days
+        if days_left < 0:
+            sys.exit(f"[BŁĄD] Certyfikat {signer.label} wygasł "
+                     f"{signer.not_after:%Y-%m-%d}. Wygeneruj nowy w Aplikacji Podatnika.")
+        log(f"Uwierzytelnienie: certyfikat {signer.label} "
+            f"(ważny do {signer.not_after:%Y-%m-%d}, {company['subject_id_type']})")
+        if days_left <= 30:
+            log(f"UWAGA: certyfikat wygasa za {days_left} dni — wygeneruj nowy.")
+    else:
+        log("Uwierzytelnienie: token KSeF")
+
+    client = KsefClient(base_url, company["nip"], company.get("token"), signer,
+                        company.get("subject_id_type", "certificateSubject"))
     retry(client.authenticate)
 
     if mode in MODES_EXPORT:

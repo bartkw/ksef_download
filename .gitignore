@@ -1,5 +1,10 @@
 .env
 firmy.json
+# Certyfikaty i klucze prywatne KSeF — NIGDY do repo
+certyfikaty/
+*.key
+*.p12
+*.pfx
 faktury/
 logs/
 .stan.json
