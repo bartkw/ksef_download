@@ -1,6 +1,9 @@
 requests>=2.31
 cryptography>=42.0
 
+# Podpis XAdES przy uwierzytelnianiu certyfikatem KSeF.
+lxml>=4.9
+
 # Scalanie PDF-ów miesiąca (folder _do_druku); używane tylko przy KSEF_FORMAT=pdf.
 pypdf>=4.0
 

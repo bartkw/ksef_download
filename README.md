@@ -1,7 +1,8 @@
 # Pobieranie faktur z KSeF 2.0
 
 Skrypt w Pythonie pobierający faktury (sprzedażowe i zakupowe) z Krajowego
-Systemu e-Faktur (KSeF 2.0) przy użyciu **tokena KSeF**. Obsługuje wiele firm,
+Systemu e-Faktur (KSeF 2.0) przy użyciu **certyfikatu KSeF** (podpis XAdES) lub —
+do końca 2026 — **tokena KSeF**. Obsługuje wiele firm,
 zapis XML lub PDF (oficjalna wizualizacja MF), podział na miesiące, rejestr CSV
 i pracę przyrostową.
 
@@ -22,7 +23,8 @@ i pracę przyrostową.
 ## Wymagania
 
 - Python 3.10+
-- Token KSeF wygenerowany w Aplikacji Podatnika KSeF (w kontekście Twojej firmy)
+- Certyfikat KSeF typu **Uwierzytelnianie** (plik `.crt` + klucz prywatny `.key`)
+  z Aplikacji Podatnika KSeF — albo, do końca 2026, token KSeF
 - Dla `KSEF_FORMAT=pdf`: Node.js ≥ 20 + generator MF (patrz „Format zapisu")
 
 ## Instalacja
@@ -94,7 +96,7 @@ Po instalacji uzupełnij `.env` (i/lub `firmy.json`) i uruchom
 
 ## Konfiguracja
 
-Ustawienia dzielą się na **firmy** (tokeny + NIP-y) i **opcje wspólne** (`.env`).
+Ustawienia dzielą się na **firmy** (certyfikaty + NIP-y) i **opcje wspólne** (`.env`).
 
 ### Firmy (`firmy.json`) — obsługa wielu firm
 
@@ -103,18 +105,41 @@ Skopiuj `firmy.example.json` do `firmy.json` i wpisz swoje firmy:
 ```json
 {
   "firmy": [
-    { "nazwa": "Moja Firma",       "nip": "8792408754", "token": "…", "env": "prod" },
-    { "nazwa": "Druga Sp. z o.o.", "nip": "5260250995", "token": "…", "env": "prod" },
-    { "nazwa": "Testowa (demo)",   "nip": "1111111111", "token": "…", "env": "demo" }
+    {
+      "nazwa": "Moja Firma", "nip": "8792408754", "env": "prod",
+      "certyfikat": "certyfikaty/moja-firma.crt",
+      "klucz": "certyfikaty/moja-firma.key",
+      "haslo_klucza": "env:KSEF_HASLO_MOJA_FIRMA"
+    },
+    { "nazwa": "Testowa (demo)", "nip": "1111111111", "token": "…", "env": "demo" }
   ]
 }
 ```
+
+#### Uwierzytelnienie certyfikatem
+
+Tokeny KSeF tracą ważność z końcem 2026 — docelowo używaj certyfikatu KSeF
+typu **Uwierzytelnianie** (Aplikacja Podatnika → Certyfikaty). Pola firmy:
+
+- `certyfikat` – plik certyfikatu (`.crt`/`.cer`/`.pem`, PEM lub DER) albo
+  jeden plik `.p12`/`.pfx` z certyfikatem i kluczem,
+- `klucz` – klucz prywatny (`.key`/`.pem`), pomiń przy `.p12`,
+- `haslo_klucza` – hasło do klucza; najlepiej `env:NAZWA_ZMIENNEJ` (hasło
+  w zmiennej środowiskowej / `.env`, nie w `firmy.json`). Bez hasła skrypt
+  zapyta o nie w terminalu (w cronie musi być podane),
+- `typ_identyfikatora` – `certificateSubject` (domyślnie) albo
+  `certificateFingerprint` (gdy uprawnienia nadano na odcisk certyfikatu).
+
+Ścieżki względne liczone są od folderu skryptu — wygodnie trzymać pliki w
+`certyfikaty/` (folder jest w `.gitignore`, podobnie jak `*.key`, `*.p12`,
+`*.pfx`). Jeśli firma ma i certyfikat, i token, używany jest certyfikat.
+Skrypt ostrzega, gdy certyfikat wygasa w ciągu 30 dni.
 
 Przy uruchomieniu skrypt **zapyta, dla której firmy** pobrać faktury. Każda firma
 ma własny folder wyników: `faktury/<nazwa firmy>/…`.
 
 > Jeśli nie utworzysz `firmy.json`, skrypt użyje pojedynczej firmy z `.env`
-> (`KSEF_TOKEN` + `KSEF_NIP`) — działa jak wcześniej.
+> (`KSEF_NIP` + `KSEF_CERT`/`KSEF_KEY`/`KSEF_KEY_PASSWORD`, albo `KSEF_TOKEN`).
 
 ### Opcje wspólne (`.env`)
 
@@ -130,7 +155,7 @@ Skopiuj `env.example.txt` do `.env` i ustaw:
 - `KSEF_DATE_FROM`, `KSEF_DATE_TO` – zakres dat dla uruchomień
   **nieinteraktywnych** (np. cron); interaktywnie skrypt pyta o daty.
 
-> ⚠️ Nie commituj `firmy.json` ani `.env` (zawierają tokeny). Oba są w `.gitignore`.
+> ⚠️ Nie commituj `firmy.json`, `.env` ani plików certyfikatów/kluczy. Wszystkie są w `.gitignore`.
 
 ## Uruchomienie
 
@@ -270,8 +295,10 @@ python3 ksef_pobierz.py --firma all --od-ostatniego --quiet
 ## Jak to działa (KSeF 2.0)
 
 1. `POST /auth/challenge` – pobranie wyzwania i znacznika czasu.
-2. Szyfrowanie `token|timestamp` kluczem publicznym MF (RSA-OAEP SHA-256).
-3. `POST /auth/ksef-token` – uwierzytelnienie tokenem.
+2. **Certyfikat:** dokument `AuthTokenRequest` (challenge + NIP) podpisany
+   XAdES-BES (enveloped, RSA-SHA256 lub ECDSA-SHA256).
+   **Token:** szyfrowanie `token|timestamp` kluczem publicznym MF (RSA-OAEP SHA-256).
+3. `POST /auth/xades-signature` (certyfikat) albo `POST /auth/ksef-token` (token).
 4. `GET /auth/{referenceNumber}` – oczekiwanie na sukces.
 5. `POST /auth/token/redeem` – pobranie `accessToken` (Bearer).
 6. `POST /invoices/query/metadata` – lista numerów KSeF (osobno sprzedaż/zakup).
